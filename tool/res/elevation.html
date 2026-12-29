@@ -136,6 +136,41 @@
             flex: 1;
             min-height: 0;
         }
+        .layers-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            grid-template-rows: 1fr 1fr;
+            gap: 10px;
+            flex: 1;
+            min-height: 0;
+        }
+        .layer-card {
+            position: relative;
+            min-height: 0;
+            border-radius: var(--radius-md);
+            overflow: hidden;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            background: #0d1017;
+        }
+        .layer-card canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+        .layer-select {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            background: rgba(14, 16, 22, 0.85);
+            color: #e7e9f2;
+            font: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
         .pane {
             position: relative;
             min-height: 0;
@@ -345,7 +380,8 @@
                     <span id="stream-status-text">等待数据...</span>
                 </div>
                 <div class="tab-group" role="tablist">
-                    <button class="tab-btn is-active" data-view="dual" type="button">深度 + 高程双流</button>
+                    <button class="tab-btn is-active" data-view="dual" type="button">滤波对比 + 高程双流</button>
+                    <button class="tab-btn" data-view="layers" type="button">多层高程图 (2×2)</button>
                     <button class="tab-btn" data-view="iso3d" type="button">2.5D 交互高程图</button>
                 </div>
             </div>
@@ -353,18 +389,49 @@
             <div class="stage-content">
                 <div id="view-dual" class="dual-grid">
                     <div class="pane">
-                        <img id="img-depth" src="/stream/depth.mjpg" alt="RealSense D435i Depth Stream">
-                        <span class="pane-label">D435i 深度相机串流</span>
+                        <img id="img-depth" src="/stream/depth.mjpg" alt="Mid-360 Filter / Depth Stream">
+                        <span class="pane-label" id="left-pane-label">Mid-360 滤波诊断流 (绿=保留 · 黄=顶棚 · 紫=自滤 · 红=离群点)</span>
                     </div>
                     <div class="pane">
                         <img id="img-elev" src="/stream/elevation.mjpg" alt="Rolling Elevation Map Stream">
-                        <span class="pane-label">里程计对齐高程图 (绿锥=云台FOV · 蓝圈=车下盲区记忆)</span>
+                        <span class="pane-label">里程计对齐高程图 (白框=底盘 · 蓝圈=车下盲区记忆)</span>
+                    </div>
+                </div>
+
+                <div id="view-layers" class="layers-grid hidden">
+                    <div class="layer-card">
+                        <canvas id="layer-elev"></canvas>
+                        <span class="pane-label">Layer 1 · 融合地面高程 (Kalman Fused Z)</span>
+                    </div>
+                    <div class="layer-card">
+                        <canvas id="layer-inpaint"></canvas>
+                        <span class="pane-label">Layer 2 · 空洞补全高程 (Inpainted RL Layer)</span>
+                    </div>
+                    <div class="layer-card">
+                        <canvas id="layer-trav"></canvas>
+                        <span class="pane-label">Layer 3 · 可通行性 / 坡度层 (绿=平地 · 红=陡坡/台阶)</span>
+                    </div>
+                    <div class="layer-card">
+                        <canvas id="layer-extra"></canvas>
+                        <select id="extra-layer-select" class="layer-select">
+                            <option value="confidence">置信度 (Confidence)</option>
+                            <option value="upperBound">上界 / 净空层 (Upper Bound)</option>
+                            <option value="age">记忆年龄 (Memory Age)</option>
+                        </select>
+                        <span class="pane-label" id="extra-layer-label">Layer 4 · 置信度层 (Confidence)</span>
                     </div>
                 </div>
 
                 <div id="view-iso3d" class="canvas-wrap hidden">
                     <canvas id="iso-canvas"></canvas>
-                    <span class="canvas-hint">拖拽旋转视角 · 滚轮缩放 · 白框=车体 · 绿锥=云台前下视场</span>
+                    <select id="iso-layer-select" class="layer-select">
+                        <option value="heights">着色：融合高程</option>
+                        <option value="inpainted">着色：补全高程 (RL)</option>
+                        <option value="traversability">着色：可通行性/坡度</option>
+                        <option value="confidence">着色：置信度</option>
+                        <option value="age">着色：记忆年龄</option>
+                    </select>
+                    <span class="canvas-hint">拖拽旋转视角 · 滚轮缩放 · 白框=车体 · 蓝线=轨迹</span>
                 </div>
 
                 <div class="profile-bar">
@@ -383,8 +450,8 @@
                     </svg>
                 </span>
                 <div>
-                    <h1>RMCS 高程图监控</h1>
-                    <p>D435i 云台前下深度 &amp; 长时盲区记忆</p>
+                    <h1>RMCS 多层高程图监控</h1>
+                    <p>Mid-360 / Point-LIO · 多层栅格与滤波诊断</p>
                 </div>
                 <button id="theme-btn" class="theme-btn" type="button">主题</button>
             </header>
@@ -403,15 +470,30 @@
                     <span class="stat-val" id="cov-val">-</span>
                 </div>
                 <div class="kv-list">
-                    <div class="kv-row"><span>相机健康</span><span class="kv-val" id="v-cam">-</span></div>
+                    <div class="kv-row"><span>传感器状态</span><span class="kv-val" id="v-cam">-</span></div>
                     <div class="kv-row"><span>建图模式 / 姿态源</span><span class="kv-val" id="v-tf">-</span></div>
-                    <div class="kv-row"><span>VIO 追踪 / 子图体素</span><span class="kv-val" id="v-vio">-</span></div>
-                    <div class="kv-row"><span>动态高度 Z (相机/底盘)</span><span class="kv-val" id="v-height">-</span></div>
-                    <div class="kv-row"><span>相机 IMU 拍摄角 (俯仰/横滚)</span><span class="kv-val" id="v-imu">-</span></div>
-                    <div class="kv-row"><span>VSLAM 位姿 (X, Y, Yaw)</span><span class="kv-val" id="v-pose">-</span></div>
-                    <div class="kv-row"><span>深度 / 建图帧率</span><span class="kv-val" id="v-fps">-</span></div>
+                    <div class="kv-row"><span>LIO / VIO 追踪</span><span class="kv-val" id="v-vio">-</span></div>
+                    <div class="kv-row"><span>动态高度 Z (底盘)</span><span class="kv-val" id="v-height">-</span></div>
+                    <div class="kv-row"><span>里程计位姿 (X, Y, Yaw)</span><span class="kv-val" id="v-pose">-</span></div>
+                    <div class="kv-row"><span>点云 / 建图帧率</span><span class="kv-val" id="v-fps">-</span></div>
                     <div class="kv-row"><span>有效栅格 / 融合点</span><span class="kv-val" id="v-cells">-</span></div>
                     <div class="kv-row"><span>高程范围 (世界系)</span><span class="kv-val" id="v-zrange">-</span></div>
+                </div>
+            </section>
+
+            <section class="panel-group">
+                <h2>Mid-360 滤波效果统计</h2>
+                <div class="stat-row">
+                    <span class="stat-label">保留率</span>
+                    <div class="meter"><div class="meter-fill" id="keep-meter"></div></div>
+                    <span class="stat-val" id="keep-val">-</span>
+                </div>
+                <div class="kv-list">
+                    <div class="kv-row"><span>原始点 / 融合保留</span><span class="kv-val" id="f-raw-acc">-</span></div>
+                    <div class="kv-row"><span>顶棚高度过滤 / 距离盲区</span><span class="kv-val" id="f-ceil-rng">-</span></div>
+                    <div class="kv-row"><span>车体自滤 / 地图越界</span><span class="kv-val" id="f-self-oom">-</span></div>
+                    <div class="kv-row"><span>马氏离群 / 边缘锐化</span><span class="kv-val" id="f-maha-edge">-</span></div>
+                    <div class="kv-row"><span>射线可见性清除格</span><span class="kv-val" id="f-vis">-</span></div>
                 </div>
             </section>
 
@@ -463,9 +545,24 @@
                 btn.classList.add('is-active');
                 activeView = btn.dataset.view;
                 $('view-dual').classList.toggle('hidden', activeView !== 'dual');
+                $('view-layers').classList.toggle('hidden', activeView !== 'layers');
                 $('view-iso3d').classList.toggle('hidden', activeView !== 'iso3d');
+                if (activeView === 'layers' && latestState) drawMultiLayers(latestState);
                 if (activeView === 'iso3d' && latestState) drawIso3d(latestState);
             });
+        });
+
+        $('extra-layer-select').addEventListener('change', () => {
+            const labels = {
+                confidence: 'Layer 4 · 置信度层 (Confidence)',
+                upperBound: 'Layer 4 · 上界 / 净空层 (Upper Bound)',
+                age: 'Layer 4 · 记忆年龄层 (Memory Age)'
+            };
+            $('extra-layer-label').textContent = labels[$('extra-layer-select').value] || 'Layer 4';
+            if (activeView === 'layers' && latestState) drawMultiLayers(latestState);
+        });
+        $('iso-layer-select').addEventListener('change', () => {
+            if (activeView === 'iso3d' && latestState) drawIso3d(latestState);
         });
 
         $('pause-btn').addEventListener('click', () => {
@@ -512,6 +609,92 @@
             return `rgb(${r},${g},${b})`;
         }
 
+        function travColor(v) {
+            const t = Math.max(0, Math.min(1, v));
+            const r = Math.round(235 * (1 - t) + 34 * t);
+            const g = Math.round(65 * (1 - t) + 211 * t);
+            const b = Math.round(65 * (1 - t) + 125 * t);
+            return `rgb(${r},${g},${b})`;
+        }
+
+        function drawLayer2d(canvasId, state, mode) {
+            const canvas = $(canvasId);
+            const rect = canvas.getBoundingClientRect();
+            if (rect.width < 10 || rect.height < 10) return;
+            if (canvas.width !== Math.round(rect.width) || canvas.height !== Math.round(rect.height)) {
+                canvas.width = Math.round(rect.width);
+                canvas.height = Math.round(rect.height);
+            }
+            const ctx = canvas.getContext('2d');
+            const w = canvas.width, h = canvas.height;
+            ctx.fillStyle = '#0d1017';
+            ctx.fillRect(0, 0, w, h);
+
+            const g = state.grid;
+            if (!g || !g.n) return;
+            const n = g.n;
+            const side = Math.min(w, h) - 16;
+            const ox = (w - side) * 0.5, oy = (h - side) * 0.5;
+            const cell = side / n;
+            const zMinVis = state.elevVisMinM ?? -0.30;
+            const zSpanVis = Math.max(0.1, (state.elevVisMaxM ?? 0.90) - zMinVis);
+
+            const arr =
+                mode === 'inpainted' ? g.inpainted :
+                mode === 'traversability' ? g.traversability :
+                mode === 'upperBound' ? g.upperBound :
+                mode === 'confidence' ? g.confidence :
+                mode === 'age' ? g.age : g.heights;
+            if (!arr) return;
+
+            for (let ix = 0; ix < n; ix++) {
+                const row = n - 1 - ix;
+                for (let iy = 0; iy < n; iy++) {
+                    const col = n - 1 - iy;
+                    const idx = ix * n + iy;
+                    const v = arr[idx];
+                    if (v === null || v === undefined) continue;
+                    if (mode === 'confidence' && v <= 0.01) continue;
+                    let color;
+                    if (mode === 'heights' || mode === 'inpainted' || mode === 'upperBound') {
+                        color = turboColor((v - zMinVis) / zSpanVis);
+                    } else if (mode === 'traversability') {
+                        color = travColor(v);
+                    } else if (mode === 'confidence') {
+                        const c = Math.max(0, Math.min(1, v));
+                        color = `rgb(${Math.round(30 + 60 * c)},${Math.round(60 + 185 * c)},${Math.round(120 + 135 * c)})`;
+                    } else {
+                        const a = Math.max(0, Math.min(1, v / 30.0));
+                        color = `rgb(${Math.round(50 + 205 * a)},${Math.round(220 - 150 * a)},${Math.round(140 - 90 * a)})`;
+                    }
+                    ctx.fillStyle = color;
+                    ctx.fillRect(ox + col * cell, oy + row * cell, Math.ceil(cell), Math.ceil(cell));
+                }
+            }
+
+            const res = g.resolutionM, half = 0.5 * n * res;
+            const pxPerM = side / (n * res);
+            const rx = state.odomX - g.centerX, ry = state.odomY - g.centerY;
+            const toPx = (dx, dy) => [ox + (half - dy) * pxPerM, oy + (half - dx) * pxPerM];
+            const cy = Math.cos(state.odomYaw), sy = Math.sin(state.odomYaw);
+            const box = [[0.28, 0.24], [0.28, -0.24], [-0.28, -0.24], [-0.28, 0.24]].map(([bx, by]) =>
+                toPx(rx + cy * bx - sy * by, ry + sy * bx + cy * by)
+            );
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            box.forEach(([px, py], i) => i ? ctx.lineTo(px, py) : ctx.moveTo(px, py));
+            ctx.closePath();
+            ctx.stroke();
+        }
+
+        function drawMultiLayers(state) {
+            drawLayer2d('layer-elev', state, 'heights');
+            drawLayer2d('layer-inpaint', state, 'inpainted');
+            drawLayer2d('layer-trav', state, 'traversability');
+            drawLayer2d('layer-extra', state, $('extra-layer-select').value);
+        }
+
         function drawIso3d(state) {
             const rect = isoCanvas.getBoundingClientRect();
             if (rect.width < 10 || rect.height < 10) return;
@@ -540,16 +723,23 @@
                 return [sx, sy, yr];
             };
 
+            const isoMode = $('iso-layer-select').value || 'heights';
+            const heightSrc = (isoMode === 'inpainted' && g.inpainted) ? g.inpainted : g.heights;
             const points = [];
             for (let ix = 0; ix < n; ix++) {
                 const wx = -half + (ix + 0.5) * res;
                 for (let iy = 0; iy < n; iy++) {
                     const idx = ix * n + iy;
-                    const z = g.heights[idx];
+                    const z = heightSrc[idx];
                     if (z === null || z === undefined) continue;
                     const wy = -half + (iy + 0.5) * res;
                     const [sx, sy, depth] = project(wx, wy, z);
-                    points.push({ sx, sy, depth, z, c: g.confidence[idx] || 0 });
+                    points.push({
+                        sx, sy, depth, z,
+                        c: g.confidence[idx] || 0,
+                        tr: g.traversability ? g.traversability[idx] : 1,
+                        age: g.age ? g.age[idx] : 0
+                    });
                 }
             }
             points.sort((a, b) => b.depth - a.depth);
@@ -558,9 +748,22 @@
             const zSpanVis = Math.max(0.1, (state.elevVisMaxM ?? 0.90) - zMinVis);
             const ptSize = Math.max(2.5, scale * res * 0.85);
             for (const p of points) {
-                const norm = (p.z - zMinVis) / zSpanVis;
-                ctx.globalAlpha = 0.35 + 0.65 * Math.min(1, p.c);
-                ctx.fillStyle = turboColor(norm);
+                if (isoMode === 'traversability') {
+                    ctx.globalAlpha = 0.9;
+                    ctx.fillStyle = travColor(p.tr ?? 1);
+                } else if (isoMode === 'confidence') {
+                    const c = Math.max(0, Math.min(1, p.c));
+                    ctx.globalAlpha = 0.9;
+                    ctx.fillStyle = `rgb(${Math.round(30 + 60 * c)},${Math.round(60 + 185 * c)},${Math.round(120 + 135 * c)})`;
+                } else if (isoMode === 'age') {
+                    const a = Math.max(0, Math.min(1, (p.age ?? 0) / 30.0));
+                    ctx.globalAlpha = 0.9;
+                    ctx.fillStyle = `rgb(${Math.round(50 + 205 * a)},${Math.round(220 - 150 * a)},${Math.round(140 - 90 * a)})`;
+                } else {
+                    const norm = (p.z - zMinVis) / zSpanVis;
+                    ctx.globalAlpha = 0.35 + 0.65 * Math.min(1, p.c);
+                    ctx.fillStyle = turboColor(norm);
+                }
                 ctx.fillRect(p.sx - ptSize * 0.5, p.sy - ptSize * 0.5, ptSize, ptSize);
             }
             ctx.globalAlpha = 1.0;
@@ -685,14 +888,13 @@
                         const online = Boolean(s.streamOnline);
                         $('stream-status').dataset.tone = online ? 'live' : 'idle';
                         $('stream-status-text').textContent = online ? `实时串流 #${s.seq}` : '信号超时';
-                        $('v-cam').textContent = s.cameraHealthy ? '正常 (D435i)' : '离线';
-                        $('v-cam').dataset.ok = String(Boolean(s.cameraHealthy));
-                        $('v-tf').textContent = `${s.poseMode || 'VIO'} · ${s.usingCameraImu ? 'D435i IMU' : (s.usingTf ? 'RMCS /tf' : '关节角')}`;
+                        $('v-cam').textContent = s.lidarHealthy ? 'Mid-360 在线' : (s.cameraHealthy ? 'D435i 在线' : '离线');
+                        $('v-cam').dataset.ok = String(Boolean(s.lidarHealthy || s.cameraHealthy));
+                        $('v-tf').textContent = `${s.poseMode || 'PointLIO'} · ${s.usingTf ? 'RMCS /tf' : (s.lioTrackingOk ? 'Point-LIO' : '本地')}`;
                         const vio = s.vio || {};
-                        $('v-vio').textContent = `${vio.ok ? 'OK' : 'PRED'} · ${vio.inliers ?? 0} in (${(vio.rmseMm ?? 0).toFixed(1)}mm) · ${vio.submapVoxels ?? 0} vox`;
-                        $('v-vio').dataset.ok = String(Boolean(vio.ok));
-                        $('v-height').textContent = `${(s.cameraZ ?? s.baseZ ?? 0).toFixed(2)}m / ${(s.baseZ ?? 0).toFixed(2)}m${s.usingLegFk ? ' (FK)' : ''}`;
-                        $('v-imu').textContent = `${s.imuPitchDeg.toFixed(1)}° / ${s.imuRollDeg.toFixed(1)}°`;
+                        $('v-vio').textContent = s.lioTrackingOk ? 'Point-LIO 6-DoF OK' : `${vio.ok ? 'VIO OK' : 'PRED'} · ${vio.inliers ?? 0} in`;
+                        $('v-vio').dataset.ok = String(Boolean(s.lioTrackingOk || vio.ok));
+                        $('v-height').textContent = `${(s.baseZ ?? 0).toFixed(2)}m${s.usingLegFk ? ' (FK/ToF)' : ''}`;
                         $('v-pose').textContent = `(${s.odomX.toFixed(2)}, ${s.odomY.toFixed(2)})m · ${(s.odomYaw * 57.2958).toFixed(1)}°`;
                         $('v-fps').textContent = `${s.depthFps.toFixed(1)} / ${s.mapFps.toFixed(1)} Hz`;
                         $('v-cells').textContent = `${s.validCells} / ${s.fusedPoints} pts`;
@@ -702,7 +904,19 @@
                         const covPct = s.underChassisCoverage * 100;
                         setMeter($('cov-meter'), $('cov-val'), covPct, `${covPct.toFixed(1)}%`);
 
+                        const fs = s.filterStats || {};
+                        const rawN = fs.raw || 0;
+                        const accN = fs.accepted || 0;
+                        const keepPct = rawN > 0 ? (accN / rawN * 100) : 0;
+                        setMeter($('keep-meter'), $('keep-val'), keepPct, `${keepPct.toFixed(1)}%`);
+                        $('f-raw-acc').textContent = `${rawN} / ${accN}`;
+                        $('f-ceil-rng').textContent = `${fs.ceiling ?? 0} / ${fs.range ?? 0}`;
+                        $('f-self-oom').textContent = `${fs.selfFilter ?? 0} / ${fs.outOfMap ?? 0}`;
+                        $('f-maha-edge').textContent = `${fs.mahalanobis ?? 0} / ${fs.edgeSharpen ?? 0}`;
+                        $('f-vis').textContent = `${fs.visCleared ?? 0} cells`;
+
                         drawWheelProfiles(s);
+                        if (activeView === 'layers') drawMultiLayers(s);
                         if (activeView === 'iso3d') drawIso3d(s);
                     }
                 } catch {}

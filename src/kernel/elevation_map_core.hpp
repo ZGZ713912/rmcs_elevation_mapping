@@ -136,6 +136,26 @@ struct ElevationPointCloudItem {
     float age_s = 0.0f;
 };
 
+struct FilterStats {
+    std::size_t raw_input_points = 0;
+    std::size_t accepted_points = 0;
+    std::size_t rejected_range = 0;
+    std::size_t rejected_ceiling = 0;
+    std::size_t rejected_self_filter = 0;
+    std::size_t rejected_out_of_map = 0;
+    std::size_t rejected_mahalanobis = 0;
+    std::size_t rejected_edge_sharpen = 0;
+    std::size_t visibility_cleared_cells = 0;
+};
+
+struct FilterDebugPoint {
+    float x_rel = 0.0f;
+    float y_rel = 0.0f;
+    float z_rel = 0.0f;
+    // 0 = accepted, 1 = range, 2 = ceiling/height, 3 = self_filter, 4 = mahalanobis, 5 = edge_sharpen.
+    std::uint8_t category = 0;
+};
+
 struct ElevationMapStatistics {
     std::size_t valid_cells = 0;
     std::size_t total_cells = 0;
@@ -144,6 +164,7 @@ struct ElevationMapStatistics {
     double cumulative_drift_z_m = 0.0;
     float min_elevation_m = 0.0f;
     float max_elevation_m = 0.0f;
+    FilterStats filter{};
 };
 
 struct DenseGridSnapshot {
@@ -153,9 +174,14 @@ struct DenseGridSnapshot {
     Eigen::Vector3d center = Eigen::Vector3d::Zero();
     Eigen::Vector2d robot_xy = Eigen::Vector2d::Zero();
     double robot_yaw = 0.0;
-    std::vector<float> elevation;  // [n * n], logical (ix * n + iy), NaN if invalid.
-    std::vector<float> confidence; // [n * n], [0, 1].
-    std::vector<float> age_s;      // [n * n].
+    std::vector<float> elevation;      // [n * n], logical (ix * n + iy), NaN if invalid.
+    std::vector<float> inpainted;      // [n * n], hole-filled RL elevation layer, NaN if empty.
+    std::vector<float> traversability; // [n * n], [0, 1] (1 = flat/passable, 0 = steep/wall).
+    std::vector<float> upper_bound;    // [n * n], ceiling/visibility upper bound, NaN if unset.
+    std::vector<float> confidence;     // [n * n], [0, 1].
+    std::vector<float> age_s;          // [n * n].
+    FilterStats filter_stats{};
+    std::vector<FilterDebugPoint> debug_points;
 };
 
 // Odom-aligned rolling 2.5D elevation map modeled after leggedrobotics/elevation_mapping_cupy
@@ -426,29 +452,59 @@ public:
 
         projected_points_.clear();
         projected_points_.reserve(points_odom.size());
+        last_filter_stats_ = {};
+        last_filter_stats_.raw_input_points = points_odom.size();
+        last_debug_points_.clear();
+        const std::size_t dbg_stride = std::max<std::size_t>(1, points_odom.size() / 4000);
+        last_debug_points_.reserve(std::min<std::size_t>(points_odom.size(), 4500));
 
-        for (const auto& pt_f : points_odom) {
+        for (std::size_t pi = 0; pi < points_odom.size(); ++pi) {
+            const auto& pt_f = points_odom[pi];
             if (!pt_f.allFinite())
                 continue;
+            const bool record_dbg = (pi % dbg_stride) == 0;
             const Eigen::Vector3d p_rel = pt_f.cast<double>() - center_;
             const double d2 = (p_rel - sensor_rel).squaredNorm();
-            if (d2 < min_d2 || d2 > max_d2)
+            if (d2 < min_d2 || d2 > max_d2) {
+                ++last_filter_stats_.rejected_range;
+                if (record_dbg) {
+                    last_debug_points_.push_back(FilterDebugPoint{
+                        static_cast<float>(p_rel.x()), static_cast<float>(p_rel.y()),
+                        static_cast<float>(p_rel.z()), 1u});
+                }
                 continue;
+            }
 
             const double dxy =
                 std::max(std::hypot(p_rel.x(), p_rel.y()) - cfg_.ramped_height_range_b, 0.0);
             const double z_lim = dxy * cfg_.ramped_height_range_a + cfg_.ramped_height_range_c;
             const double dz_sensor = p_rel.z() - sensor_rel.z();
-            if (dz_sensor > z_lim || dz_sensor > sensor.max_height_above_sensor_m)
+            if (dz_sensor > z_lim || dz_sensor > sensor.max_height_above_sensor_m) {
+                ++last_filter_stats_.rejected_ceiling;
+                if (record_dbg) {
+                    last_debug_points_.push_back(FilterDebugPoint{
+                        static_cast<float>(p_rel.x()), static_cast<float>(p_rel.y()),
+                        static_cast<float>(p_rel.z()), 2u});
+                }
                 continue;
+            }
 
-            if (do_self_filter && is_self_hit_body(r_body_from_odom * (p_rel - body_rel)))
+            if (do_self_filter && is_self_hit_body(r_body_from_odom * (p_rel - body_rel))) {
+                ++last_filter_stats_.rejected_self_filter;
+                if (record_dbg) {
+                    last_debug_points_.push_back(FilterDebugPoint{
+                        static_cast<float>(p_rel.x()), static_cast<float>(p_rel.y()),
+                        static_cast<float>(p_rel.z()), 3u});
+                }
                 continue;
+            }
 
             const int ix = static_cast<int>(std::floor((p_rel.x() + half_length_) / res));
             const int iy = static_cast<int>(std::floor((p_rel.y() + half_length_) / res));
-            if (ix <= 0 || ix >= n_ - 1 || iy <= 0 || iy >= n_ - 1)
+            if (ix <= 0 || ix >= n_ - 1 || iy <= 0 || iy >= n_ - 1) {
+                ++last_filter_stats_.rejected_out_of_map;
                 continue;
+            }
 
             projected_points_.push_back(
                 ProjectedPoint{
@@ -464,7 +520,7 @@ public:
         if (projected_points_.empty())
             return 0;
 
-        fuse_projected_points(sensor_rel, allow_drift_compensation, sensor);
+        fuse_projected_points(sensor_rel, allow_drift_compensation, sensor, true);
         return projected_points_.size();
     }
 
@@ -559,8 +615,18 @@ public:
         out.robot_xy = robot_xy_;
         out.robot_yaw = robot_yaw_;
         out.elevation.resize(total_cells_);
+        out.inpainted.resize(total_cells_);
+        out.traversability.resize(total_cells_);
+        out.upper_bound.resize(total_cells_);
         out.confidence.resize(total_cells_);
         out.age_s.resize(total_cells_);
+        out.filter_stats = last_filter_stats_;
+        out.debug_points = last_debug_points_;
+
+        std::vector<float> filled_h;
+        std::vector<std::uint8_t> filled_m;
+        if (cfg_.inpaint_iterations > 0)
+            build_inpainted_layer(filled_h, filled_m);
 
         const float nan_val = std::numeric_limits<float>::quiet_NaN();
         for (int ix = 0; ix < n_; ++ix) {
@@ -569,13 +635,24 @@ public:
                 const std::size_t st = storage_index(ix, iy);
                 if (is_valid_[st] > 0.5f) {
                     out.elevation[dst] = elevation_[st];
+                    out.traversability[dst] = traversability_[st];
                     out.confidence[dst] = cell_confidence(st);
                     out.age_s[dst] = time_since_update_[st];
                 } else {
                     out.elevation[dst] = nan_val;
+                    out.traversability[dst] = nan_val;
                     out.confidence[dst] = 0.0f;
                     out.age_s[dst] = static_cast<float>(cfg_.max_age_s);
                 }
+                if (!filled_h.empty() && filled_m[dst])
+                    out.inpainted[dst] = filled_h[dst];
+                else
+                    out.inpainted[dst] = out.elevation[dst];
+
+                if (is_valid_[st] > 0.5f || is_upper_bound_[st] > 0.5f)
+                    out.upper_bound[dst] = upper_bound_[st];
+                else
+                    out.upper_bound[dst] = nan_val;
             }
         }
     }
@@ -680,6 +757,7 @@ public:
             st.max_elevation_m = zmax;
         }
         st.under_chassis_coverage = compute_under_chassis_coverage();
+        st.filter = last_filter_stats_;
         return st;
     }
 
@@ -810,7 +888,7 @@ private:
 
     void fuse_projected_points(
         const Eigen::Vector3d& sensor_rel, bool allow_drift_compensation,
-        const SensorFusionParams& sensor) {
+        const SensorFusionParams& sensor, bool record_filter_debug = false) {
         const float min_var_f = static_cast<float>(cfg_.min_variance);
         const float max_var_f = static_cast<float>(cfg_.max_variance);
         const float init_var_f = static_cast<float>(cfg_.initial_variance);
@@ -869,7 +947,11 @@ private:
             ++hit_cnt_[idx];
         }
 
-        for (const auto& pt : projected_points_) {
+        const std::size_t dbg_stride =
+            std::max<std::size_t>(1, projected_points_.size() / 3500);
+        for (std::size_t pi = 0; pi < projected_points_.size(); ++pi) {
+            const auto& pt = projected_points_[pi];
+            const bool rec = record_filter_debug && ((pi % dbg_stride) == 0);
             const std::size_t idx = pt.storage_idx;
             const bool was_valid = is_valid_[idx] > 0.5f;
             const float map_h = elevation_[idx];
@@ -878,10 +960,18 @@ private:
 
             if (was_valid && std::abs(pt.z - map_h) > sigma_h * maha_f) {
                 variance_[idx] = std::min(variance_[idx] + out_var_f, init_var_f);
+                if (record_filter_debug)
+                    ++last_filter_stats_.rejected_mahalanobis;
+                if (rec)
+                    last_debug_points_.push_back(FilterDebugPoint{pt.x, pt.y, pt.z, 4u});
                 continue;
             }
             if (cfg_.enable_edge_sharpen && hit_cnt_[idx] > cfg_.wall_num_thresh
                 && pt.z < cell_max_z_[idx] - 0.04f) {
+                if (record_filter_debug)
+                    ++last_filter_stats_.rejected_edge_sharpen;
+                if (rec)
+                    last_debug_points_.push_back(FilterDebugPoint{pt.x, pt.y, pt.z, 5u});
                 continue;
             }
 
@@ -894,6 +984,10 @@ private:
             acc_h_[idx] += post_h;
             acc_v_[idx] += post_v;
             ++acc_cnt_[idx];
+            if (record_filter_debug)
+                ++last_filter_stats_.accepted_points;
+            if (rec)
+                last_debug_points_.push_back(FilterDebugPoint{pt.x, pt.y, pt.z, 0u});
         }
 
         for (const std::uint32_t idx_u32 : touched_cells_) {
@@ -994,6 +1088,7 @@ private:
                         is_upper_bound_[idx] = 1.0f;
                     }
                     if (is_valid_[idx] < 0.5f) {
+                        ++last_filter_stats_.visibility_cleared_cells;
                         const float kept_ub = upper_bound_[idx];
                         const float kept_is_ub = is_upper_bound_[idx];
                         clear_storage_cell(idx);
@@ -1205,6 +1300,8 @@ private:
     std::vector<int> hit_cnt_;
     std::vector<float> cell_max_z_;
     std::vector<std::uint32_t> touched_cells_;
+    FilterStats last_filter_stats_{};
+    std::vector<FilterDebugPoint> last_debug_points_;
 };
 
 } // namespace rmcs_elevation_mapping::kernel

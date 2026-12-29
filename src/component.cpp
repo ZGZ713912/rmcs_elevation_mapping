@@ -1254,6 +1254,8 @@ private:
                 tel.map_fps = map_fps_ema;
                 tel.valid_pixel_ratio = std::clamp(last_valid_pixel_ratio, 0.0, 1.0);
                 tel.camera_healthy = any_sensor_healthy;
+                tel.lidar_healthy = lidar_healthy;
+                tel.lio_tracking_ok = lio_fresh && has_lio_anchor;
                 tel.using_tf = current_pose.has_tf_yaw_in_base || current_pose.has_tf_pitch_in_base;
                 tel.using_camera_imu = use_camera_imu_attitude_ && current_pose.has_camera_imu;
                 tel.using_leg_fk = current_pose.has_leg_height || current_pose.has_chassis_height_tof;

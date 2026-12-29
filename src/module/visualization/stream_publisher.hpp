@@ -53,6 +53,8 @@ struct StreamTelemetry {
     double map_fps = 0.0;
     double valid_pixel_ratio = 0.0;
     bool camera_healthy = false;
+    bool lidar_healthy = false;
+    bool lio_tracking_ok = false;
     bool using_tf = false;
     bool using_camera_imu = false;
     bool using_leg_fk = false;
@@ -122,7 +124,9 @@ public:
         if (!cfg_.enabled)
             return;
 
-        cv::Mat depth_bgr = render_depth(depth_frame, telemetry);
+        cv::Mat depth_bgr = (depth_frame != nullptr && depth_frame->valid())
+                              ? render_depth(depth_frame, telemetry)
+                              : render_lidar_filter_view(grid, telemetry);
         cv::Mat elev_bgr = render_elevation_map(grid, blind_zone_radius_m, telemetry);
 
         const std::vector<int> jpg_params{cv::IMWRITE_JPEG_QUALITY, cfg_.jpeg_quality};
@@ -177,6 +181,116 @@ private:
         ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
         ofs.close();
         std::rename(tmp.c_str(), path.c_str());
+    }
+
+    cv::Mat render_lidar_filter_view(
+        const kernel::DenseGridSnapshot& grid, const StreamTelemetry& telemetry) const {
+        constexpr int kW = 640;
+        constexpr int kH = 480;
+        cv::Mat canvas(kH, kW, CV_8UC3, cv::Scalar(14, 17, 23));
+
+        const double map_len =
+            grid.n > 0 ? static_cast<double>(grid.n) * grid.resolution_m : 4.0;
+        const double half = 0.5 * map_len;
+        const double px_per_m = static_cast<double>(kH - 64) / std::max(map_len, 1.0);
+        const double cx = 0.5 * kW;
+        const double cy = 0.5 * (kH + 22);
+
+        auto to_px = [&](double dx, double dy) -> cv::Point {
+            const int px = static_cast<int>(std::lround(cx - dy * px_per_m));
+            const int py = static_cast<int>(std::lround(cy - dx * px_per_m));
+            return cv::Point(px, py);
+        };
+
+        // Metric range rings (0.5m, 1.0m, 1.5m, 2.0m).
+        const double rx = grid.robot_xy.x() - grid.center.x();
+        const double ry = grid.robot_xy.y() - grid.center.y();
+        const auto rpt = to_px(rx, ry);
+        for (double r : {0.5, 1.0, 1.5, 2.0}) {
+            if (r > half + 0.1)
+                continue;
+            const int rad = static_cast<int>(std::lround(r * px_per_m));
+            cv::circle(canvas, rpt, rad, cv::Scalar(38, 44, 58), 1, cv::LINE_AA);
+            cv::putText(
+                canvas, std::format("{:.1f}m", r), cv::Point(rpt.x + rad + 3, rpt.y - 2),
+                cv::FONT_HERSHEY_SIMPLEX, 0.34, cv::Scalar(110, 120, 140), 1, cv::LINE_AA);
+        }
+        cv::line(
+            canvas, to_px(-half, 0.0), to_px(half, 0.0), cv::Scalar(38, 44, 58), 1);
+        cv::line(
+            canvas, to_px(0.0, -half), to_px(0.0, half), cv::Scalar(38, 44, 58), 1);
+
+        // Draw categorized Mid-360 points: filtered points first, accepted terrain points on top.
+        auto color_for = [](std::uint8_t cat) -> cv::Scalar {
+            switch (cat) {
+            case 0: return cv::Scalar(115, 235, 125); // Accepted (green)
+            case 1: return cv::Scalar(110, 115, 128); // Range blind/far (gray)
+            case 2: return cv::Scalar(45, 200, 255);  // Ceiling/height filtered (amber/yellow)
+            case 3: return cv::Scalar(230, 95, 245);  // Self-filter (magenta)
+            case 4: return cv::Scalar(85, 85, 255);   // Mahalanobis outlier (red)
+            case 5: return cv::Scalar(255, 220, 90);  // Edge sharpen (cyan)
+            default: return cv::Scalar(180, 180, 180);
+            }
+        };
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& pt : grid.debug_points) {
+                const bool is_acc = (pt.category == 0);
+                if ((pass == 0 && is_acc) || (pass == 1 && !is_acc))
+                    continue;
+                const auto p = to_px(pt.x_rel, pt.y_rel);
+                if (p.x < 4 || p.x >= kW - 4 || p.y < 36 || p.y >= kH - 26)
+                    continue;
+                cv::circle(canvas, p, is_acc ? 2 : 2, color_for(pt.category), cv::FILLED);
+            }
+        }
+
+        // Draw chassis footprint & heading.
+        const double cyaw = std::cos(grid.robot_yaw);
+        const double syaw = std::sin(grid.robot_yaw);
+        auto bpt = [&](double bx, double by) {
+            return to_px(rx + cyaw * bx - syaw * by, ry + syaw * bx + cyaw * by);
+        };
+        const std::vector<cv::Point> box{
+            bpt(0.28, 0.24), bpt(0.28, -0.24), bpt(-0.28, -0.24), bpt(-0.28, 0.24)};
+        cv::polylines(canvas, box, true, cv::Scalar(245, 248, 255), 2, cv::LINE_AA);
+        cv::arrowedLine(canvas, rpt, bpt(0.45, 0.0), cv::Scalar(70, 220, 255), 2, cv::LINE_AA, 0, 0.25);
+
+        if (grid.debug_points.empty()) {
+            cv::putText(
+                canvas, "Waiting for Mid-360 LiDAR point cloud...", cv::Point(135, kH / 2),
+                cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(170, 182, 204), 1, cv::LINE_AA);
+        }
+
+        // Top HUD bar.
+        const auto& fs = grid.filter_stats;
+        const double keep_pct = fs.raw_input_points > 0
+                                  ? 100.0 * static_cast<double>(fs.accepted_points)
+                                        / static_cast<double>(fs.raw_input_points)
+                                  : 0.0;
+        cv::rectangle(canvas, cv::Rect(0, 0, kW, 34), cv::Scalar(10, 12, 18), cv::FILLED);
+        const std::string hud = std::format(
+            "Mid-360 Filter  Raw:{}  Keep:{}({:.0f}%)  Ceil:{}  Self:{}  Maha:{}",
+            fs.raw_input_points, fs.accepted_points, keep_pct, fs.rejected_ceiling,
+            fs.rejected_self_filter, fs.rejected_mahalanobis);
+        cv::putText(
+            canvas, hud, cv::Point(10, 22), cv::FONT_HERSHEY_SIMPLEX, 0.45,
+            cv::Scalar(230, 238, 250), 1, cv::LINE_AA);
+
+        // Bottom legend bar.
+        cv::rectangle(canvas, cv::Rect(0, kH - 24, kW, 24), cv::Scalar(10, 12, 18), cv::FILLED);
+        const std::array<std::pair<const char*, std::uint8_t>, 6> legend{{
+            {"Keep", 0}, {"Ceil", 2}, {"Self", 3}, {"MahaOut", 4}, {"Edge", 5}, {"Range", 1},
+        }};
+        int lx = 14;
+        for (const auto& [name, cat] : legend) {
+            cv::circle(canvas, cv::Point(lx, kH - 12), 4, color_for(cat), cv::FILLED);
+            cv::putText(
+                canvas, name, cv::Point(lx + 9, kH - 8), cv::FONT_HERSHEY_SIMPLEX, 0.38,
+                cv::Scalar(210, 218, 232), 1, cv::LINE_AA);
+            lx += 96;
+        }
+        return canvas;
     }
 
     cv::Mat render_depth(
@@ -379,9 +493,10 @@ private:
 
         cv::rectangle(canvas, cv::Rect(0, 0, kSize, 34), cv::Scalar(12, 14, 20), cv::FILLED);
         const std::string hud = std::format(
-            "{}  VIO:{}({}in)  Z:{:.2f}m  cells:{}  under:{:.0f}%", telemetry.pose_mode_label,
-            telemetry.vio.tracking_ok ? "OK" : "PRED", telemetry.vio.inliers, telemetry.base_z_m,
-            telemetry.stats.valid_cells, telemetry.stats.under_chassis_coverage * 100.0);
+            "{}  LIO:{}  Z:{:.2f}m  cells:{}  under:{:.0f}%", telemetry.pose_mode_label,
+            telemetry.lio_tracking_ok ? "OK" : (telemetry.vio.tracking_ok ? "VIO" : "PRED"),
+            telemetry.base_z_m, telemetry.stats.valid_cells,
+            telemetry.stats.under_chassis_coverage * 100.0);
         cv::putText(
             canvas, hud, cv::Point(10, 23), cv::FONT_HERSHEY_SIMPLEX, 0.44,
             cv::Scalar(230, 238, 250), 1, cv::LINE_AA);
@@ -398,9 +513,11 @@ private:
         const double center_z = grid.center.z();
 
         std::string json;
-        json.reserve(40960);
+        json.reserve(98304);
+        const auto& fs = grid.filter_stats;
         json += std::format(
-            "{{\"seq\":{},\"cameraHealthy\":{},\"usingTf\":{},\"usingCameraImu\":{},"
+            "{{\"seq\":{},\"cameraHealthy\":{},\"lidarHealthy\":{},\"lioTrackingOk\":{},"
+            "\"usingTf\":{},\"usingCameraImu\":{},"
             "\"usingLegFk\":{},\"poseMode\":\"{}\","
             "\"depthFps\":{:.1f},\"mapFps\":{:.1f},\"validPixelRatio\":{:.3f},"
             "\"validCells\":{},\"totalCells\":{},\"fusedPoints\":{},"
@@ -414,10 +531,14 @@ private:
             "\"lookYawOdom\":{:.4f},\"lookPitchDownRad\":{:.4f},"
             "\"blindZoneRadiusM\":{:.3f},\"cameraHfovDeg\":{:.1f},"
             "\"elevVisMinM\":{:.2f},\"elevVisMaxM\":{:.2f},"
+            "\"filterStats\":{{\"raw\":{},\"accepted\":{},\"range\":{},\"ceiling\":{},"
+            "\"selfFilter\":{},\"outOfMap\":{},\"mahalanobis\":{},\"edgeSharpen\":{},\"visCleared\":{}}},"
             "\"vio\":{{\"ok\":{},\"inliers\":{},\"extracted\":{},\"rmseMm\":{:.1f},"
             "\"submapVoxels\":{},\"degenerateXy\":{}}},"
             "\"trajectory\":[",
-            t.frame_sequence, t.camera_healthy ? "true" : "false", t.using_tf ? "true" : "false",
+            t.frame_sequence, t.camera_healthy ? "true" : "false",
+            t.lidar_healthy ? "true" : "false", t.lio_tracking_ok ? "true" : "false",
+            t.using_tf ? "true" : "false",
             t.using_camera_imu ? "true" : "false", t.using_leg_fk ? "true" : "false",
             t.pose_mode_label, t.depth_fps, t.map_fps, t.valid_pixel_ratio, t.stats.valid_cells,
             t.stats.total_cells, t.stats.fused_points_last_frame, t.stats.under_chassis_coverage,
@@ -427,6 +548,9 @@ private:
             t.odom_yaw_rad, t.base_z_m, t.camera_z_m, t.camera_look_yaw_odom,
             t.camera_look_pitch_down_rad, blind_zone_radius_m, cfg_.camera_hfov_deg,
             cfg_.elevation_vis_min_m, cfg_.elevation_vis_max_m,
+            fs.raw_input_points, fs.accepted_points, fs.rejected_range, fs.rejected_ceiling,
+            fs.rejected_self_filter, fs.rejected_out_of_map, fs.rejected_mahalanobis,
+            fs.rejected_edge_sharpen, fs.visibility_cleared_cells,
             t.vio.tracking_ok ? "true" : "false", t.vio.inliers, t.vio.extracted_points,
             t.vio.rmse_m * 1000.0, t.vio.submap_voxels, t.vio.degenerate_xy ? "true" : "false");
 
@@ -450,8 +574,16 @@ private:
             dn, grid.resolution_m * static_cast<double>(step), grid.center.x(), grid.center.y(),
             center_z);
 
-        std::string conf_arr;
+        std::string conf_arr, inp_arr, trav_arr, ub_arr, age_arr;
         conf_arr.reserve(12000);
+        inp_arr.reserve(14000);
+        trav_arr.reserve(12000);
+        ub_arr.reserve(14000);
+        age_arr.reserve(12000);
+        const bool has_inp = grid.inpainted.size() == grid.elevation.size();
+        const bool has_trav = grid.traversability.size() == grid.elevation.size();
+        const bool has_ub = grid.upper_bound.size() == grid.elevation.size();
+        const bool has_age = grid.age_s.size() == grid.elevation.size();
         bool first = true;
         for (int ix = 0; ix < dn; ++ix) {
             for (int iy = 0; iy < dn; ++iy) {
@@ -463,18 +595,48 @@ private:
                 if (!first) {
                     json.push_back(',');
                     conf_arr.push_back(',');
+                    inp_arr.push_back(',');
+                    trav_arr.push_back(',');
+                    ub_arr.push_back(',');
+                    age_arr.push_back(',');
                 }
                 first = false;
                 if (std::isfinite(h_rel)) {
-                    // Export world-frame elevation for stable 2.5D terrain rendering.
                     json += std::format("{:.3f}", static_cast<double>(h_rel) + center_z);
                     conf_arr += std::format("{:.2f}", c);
                 } else {
                     json += "null";
                     conf_arr += "0";
                 }
+                if (has_inp && std::isfinite(grid.inpainted[idx]))
+                    inp_arr += std::format("{:.3f}", static_cast<double>(grid.inpainted[idx]) + center_z);
+                else
+                    inp_arr += "null";
+
+                if (has_trav && std::isfinite(grid.traversability[idx]))
+                    trav_arr += std::format("{:.2f}", grid.traversability[idx]);
+                else
+                    trav_arr += "null";
+
+                if (has_ub && std::isfinite(grid.upper_bound[idx]))
+                    ub_arr += std::format("{:.3f}", static_cast<double>(grid.upper_bound[idx]) + center_z);
+                else
+                    ub_arr += "null";
+
+                if (has_age && std::isfinite(h_rel))
+                    age_arr += std::format("{:.1f}", grid.age_s[idx]);
+                else
+                    age_arr += "null";
             }
         }
+        json += "],\"inpainted\":[";
+        json += inp_arr;
+        json += "],\"traversability\":[";
+        json += trav_arr;
+        json += "],\"upperBound\":[";
+        json += ub_arr;
+        json += "],\"age\":[";
+        json += age_arr;
         json += "],\"confidence\":[";
         json += conf_arr;
         json += "]},\"wheelProfiles\":{\"xMin\":";
