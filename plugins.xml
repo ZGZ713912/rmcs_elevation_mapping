@@ -1,5 +1,8 @@
 <library path="rmcs_elevation_mapping_component">
   <class type="rmcs_elevation_mapping::ElevationMapperComponent" base_class_type="rmcs_executor::Component">
-    <description>Gimbal-TF-coupled rolling 2.5D elevation mapper with long-horizon blind-spot memory and web streaming.</description>
+    <description>Gimbal-yaw/pitch TF-coupled rolling 2.5D elevation mapper fusing Mid-360 (Point-LIO and raw deskew), multi-depth cameras, and chassis ToF for wheel-leg RL.</description>
+  </class>
+  <class type="rmcs_elevation_mapping::TerrainObservation" base_class_type="rmcs_executor::Component">
+    <description>Freshness-gated wheel-track terrain observation feature bridge for wheel-leg RL inference.</description>
   </class>
 </library>

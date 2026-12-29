@@ -21,9 +21,11 @@ find_package(rmcs_description REQUIRED)
 find_package(fast_tf REQUIRED)
 find_package(rmcs_utility REQUIRED)
 find_package(realsense_camera REQUIRED)
+find_package(livox_ros_driver2 QUIET)
 
 add_library(${PROJECT_NAME}_component SHARED
     src/component.cpp
+    src/terrain_observation.cpp
 )
 target_include_directories(${PROJECT_NAME}_component
     PRIVATE
@@ -48,6 +50,13 @@ target_link_libraries(${PROJECT_NAME}_component
         ${fast_tf_LIBRARIES}
         ${rmcs_utility_LIBRARIES}
 )
+
+if(livox_ros_driver2_FOUND)
+    message(STATUS "rmcs_elevation_mapping: livox_ros_driver2 found -> enabling raw Mid-360 CustomMsg deskewing")
+    target_compile_definitions(${PROJECT_NAME}_component PRIVATE RMCS_ELEVATION_HAS_LIVOX_DRIVER2=1)
+    target_include_directories(${PROJECT_NAME}_component PRIVATE ${livox_ros_driver2_INCLUDE_DIRS})
+    target_link_libraries(${PROJECT_NAME}_component PUBLIC ${livox_ros_driver2_TARGETS})
+endif()
 
 install(
     TARGETS ${PROJECT_NAME}_component

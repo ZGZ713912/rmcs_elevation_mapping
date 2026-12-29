@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <vector>
 
 #include <eigen3/Eigen/Core>
@@ -39,7 +40,21 @@ struct ElevationMapConfig {
     double self_filter_radius_xy_m = 0.18;
     double self_filter_z_min_m = -0.32;
     double self_filter_z_max_m = 0.35;
+    // Articulated wheel-leg chassis + turret self-filter envelope in tilted BaseLink frame.
+    double self_filter_box_x_min_m = -0.34;
+    double self_filter_box_x_max_m = 0.34;
+    double self_filter_box_y_half_m = 0.30;
+    double self_filter_turret_radius_m = 0.24;
+    double self_filter_turret_z_max_m = 0.45;
     bool enable_self_filter = false;
+
+    // Dedicated LiDAR (Mid-360) noise & range parameters (linear/gentle d^2 growth vs depth camera).
+    double lidar_noise_base_m2 = 0.0002;
+    double lidar_noise_factor = 0.0004;
+    double lidar_min_valid_distance_m = 0.25;
+    double lidar_max_valid_distance_m = 6.0;
+    double lidar_max_height_above_sensor_m = 1.4;
+    int lidar_ray_stride = 16;
 
     bool enable_drift_compensation = true;
     double drift_compensation_variance_inlier = 0.05;
@@ -100,6 +115,16 @@ struct ElevationMapConfig {
             2, static_cast<int>(std::lround((profile_x_max_m - profile_x_min_m) / profile_step_m))
                    + 1);
     }
+};
+
+struct SensorFusionParams {
+    double noise_base_m2 = 1.0e-4;
+    double noise_factor = 0.004;
+    double min_valid_distance_m = 0.22;
+    double max_valid_distance_m = 3.20;
+    double max_height_above_sensor_m = 1.20;
+    int ray_stride = 12;
+    bool enable_visibility_cleanup = true;
 };
 
 struct ElevationPointCloudItem {
@@ -338,15 +363,8 @@ public:
                 if (dz_sensor > z_lim || dz_sensor > cfg_.max_height_above_sensor_m)
                     continue;
 
-                if (do_self_filter) {
-                    const Eigen::Vector3d p_body = r_body_from_odom * (p_rel - body_rel);
-                    if (p_body.head<2>().squaredNorm()
-                            <= cfg_.self_filter_radius_xy_m * cfg_.self_filter_radius_xy_m
-                        && p_body.z() >= cfg_.self_filter_z_min_m
-                        && p_body.z() <= cfg_.self_filter_z_max_m) {
-                        continue;
-                    }
-                }
+                if (do_self_filter && is_self_hit_body(r_body_from_odom * (p_rel - body_rel)))
+                    continue;
 
                 const int ix = static_cast<int>(std::floor((p_rel.x() + half_length_) / res));
                 const int iy = static_cast<int>(std::floor((p_rel.y() + half_length_) / res));
@@ -368,8 +386,98 @@ public:
         if (projected_points_.empty())
             return 0;
 
-        fuse_projected_points(sensor_rel, allow_drift_compensation);
+        const SensorFusionParams depth_params{
+            .noise_base_m2 = cfg_.sensor_noise_base_m2,
+            .noise_factor = cfg_.sensor_noise_factor,
+            .min_valid_distance_m = cfg_.min_valid_distance_m,
+            .max_valid_distance_m = cfg_.max_valid_distance_m,
+            .max_height_above_sensor_m = cfg_.max_height_above_sensor_m,
+            .ray_stride = cfg_.ray_stride,
+            .enable_visibility_cleanup = cfg_.enable_visibility_cleanup,
+        };
+        fuse_projected_points(sensor_rel, allow_drift_compensation, depth_params);
         return projected_points_.size();
+    }
+
+    // Fuse an already-deskewed 3D point cloud in gravity-aligned odom frame (e.g., Mid-360 via
+    // Point-LIO or RMCS 1 kHz PoseHistoryBuffer deskewing, or projected ToF returns) into the
+    // shared Kalman elevation grid using sensor-specific variance and tilted-body self-filtering.
+    std::size_t update_from_odom_points(
+        std::span<const Eigen::Vector3f> points_odom, const Eigen::Vector3d& sensor_origin_odom,
+        const SensorFusionParams& sensor, const PoseSnapshot* body_pose_for_self_filter = nullptr,
+        bool allow_drift_compensation = true) {
+        if (points_odom.empty() || !sensor_origin_odom.allFinite())
+            return 0;
+
+        const Eigen::Vector3d sensor_rel = sensor_origin_odom - center_;
+        const double min_d2 = sensor.min_valid_distance_m * sensor.min_valid_distance_m;
+        const double max_d2 = sensor.max_valid_distance_m * sensor.max_valid_distance_m;
+        const double res = cfg_.resolution_m;
+
+        Eigen::Matrix3d r_body_from_odom = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d body_rel = Eigen::Vector3d::Zero();
+        const bool do_self_filter = cfg_.enable_self_filter && body_pose_for_self_filter != nullptr
+                                 && body_pose_for_self_filter->valid;
+        if (do_self_filter) {
+            r_body_from_odom =
+                compute_odom_from_body_rotation(*body_pose_for_self_filter).transpose();
+            body_rel = body_pose_for_self_filter->odom_position - center_;
+        }
+
+        projected_points_.clear();
+        projected_points_.reserve(points_odom.size());
+
+        for (const auto& pt_f : points_odom) {
+            if (!pt_f.allFinite())
+                continue;
+            const Eigen::Vector3d p_rel = pt_f.cast<double>() - center_;
+            const double d2 = (p_rel - sensor_rel).squaredNorm();
+            if (d2 < min_d2 || d2 > max_d2)
+                continue;
+
+            const double dxy =
+                std::max(std::hypot(p_rel.x(), p_rel.y()) - cfg_.ramped_height_range_b, 0.0);
+            const double z_lim = dxy * cfg_.ramped_height_range_a + cfg_.ramped_height_range_c;
+            const double dz_sensor = p_rel.z() - sensor_rel.z();
+            if (dz_sensor > z_lim || dz_sensor > sensor.max_height_above_sensor_m)
+                continue;
+
+            if (do_self_filter && is_self_hit_body(r_body_from_odom * (p_rel - body_rel)))
+                continue;
+
+            const int ix = static_cast<int>(std::floor((p_rel.x() + half_length_) / res));
+            const int iy = static_cast<int>(std::floor((p_rel.y() + half_length_) / res));
+            if (ix <= 0 || ix >= n_ - 1 || iy <= 0 || iy >= n_ - 1)
+                continue;
+
+            projected_points_.push_back(
+                ProjectedPoint{
+                    static_cast<float>(p_rel.x()),
+                    static_cast<float>(p_rel.y()),
+                    static_cast<float>(p_rel.z()),
+                    static_cast<float>(d2),
+                    static_cast<std::uint32_t>(storage_index(ix, iy)),
+                });
+        }
+
+        last_fused_points_ = projected_points_.size();
+        if (projected_points_.empty())
+            return 0;
+
+        fuse_projected_points(sensor_rel, allow_drift_compensation, sensor);
+        return projected_points_.size();
+    }
+
+    [[nodiscard]] SensorFusionParams lidar_sensor_params() const noexcept {
+        return SensorFusionParams{
+            .noise_base_m2 = cfg_.lidar_noise_base_m2,
+            .noise_factor = cfg_.lidar_noise_factor,
+            .min_valid_distance_m = cfg_.lidar_min_valid_distance_m,
+            .max_valid_distance_m = cfg_.lidar_max_valid_distance_m,
+            .max_height_above_sensor_m = cfg_.lidar_max_height_above_sensor_m,
+            .ray_stride = cfg_.lidar_ray_stride,
+            .enable_visibility_cleanup = cfg_.enable_visibility_cleanup,
+        };
     }
 
     void sample_local_patch(std::vector<double>& out_flat, bool use_inpainted = true) const {
@@ -685,15 +793,31 @@ private:
             1.0f);
     }
 
+    [[nodiscard]] bool is_self_hit_body(const Eigen::Vector3d& p_body) const noexcept {
+        const double r2 = p_body.head<2>().squaredNorm();
+        const bool in_core_cyl =
+            r2 <= cfg_.self_filter_radius_xy_m * cfg_.self_filter_radius_xy_m
+            && p_body.z() >= cfg_.self_filter_z_min_m && p_body.z() <= cfg_.self_filter_z_max_m;
+        const bool in_chassis_box =
+            p_body.x() >= cfg_.self_filter_box_x_min_m && p_body.x() <= cfg_.self_filter_box_x_max_m
+            && std::abs(p_body.y()) <= cfg_.self_filter_box_y_half_m
+            && p_body.z() >= cfg_.self_filter_z_min_m && p_body.z() <= cfg_.self_filter_z_max_m;
+        const bool in_turret =
+            r2 <= cfg_.self_filter_turret_radius_m * cfg_.self_filter_turret_radius_m
+            && p_body.z() >= 0.0 && p_body.z() <= cfg_.self_filter_turret_z_max_m;
+        return in_core_cyl || in_chassis_box || in_turret;
+    }
+
     void fuse_projected_points(
-        const Eigen::Vector3d& sensor_rel, bool allow_drift_compensation) {
+        const Eigen::Vector3d& sensor_rel, bool allow_drift_compensation,
+        const SensorFusionParams& sensor) {
         const float min_var_f = static_cast<float>(cfg_.min_variance);
         const float max_var_f = static_cast<float>(cfg_.max_variance);
         const float init_var_f = static_cast<float>(cfg_.initial_variance);
         const float maha_f = static_cast<float>(cfg_.mahalanobis_thresh);
         const float out_var_f = static_cast<float>(cfg_.outlier_variance);
-        const float noise_base_f = static_cast<float>(cfg_.sensor_noise_base_m2);
-        const float noise_fac_f = static_cast<float>(cfg_.sensor_noise_factor);
+        const float noise_base_f = static_cast<float>(sensor.noise_base_m2);
+        const float noise_fac_f = static_cast<float>(sensor.noise_factor);
 
         if (cfg_.enable_drift_compensation && allow_drift_compensation) {
             double err_sum = 0.0;
@@ -795,13 +919,13 @@ private:
             }
         }
 
-        if (cfg_.enable_visibility_cleanup)
-            visibility_cleanup(sensor_rel);
+        if (sensor.enable_visibility_cleanup)
+            visibility_cleanup(sensor_rel, sensor.ray_stride);
 
         update_normals_and_traversability();
     }
 
-    void visibility_cleanup(const Eigen::Vector3d& sensor_rel) {
+    void visibility_cleanup(const Eigen::Vector3d& sensor_rel, int ray_stride_override = 0) {
         const float ox = static_cast<float>(sensor_rel.x());
         const float oy = static_cast<float>(sensor_rel.y());
         const float oz = static_cast<float>(sensor_rel.z());
@@ -814,7 +938,7 @@ private:
         const float cleanup_step = static_cast<float>(cfg_.cleanup_step);
         const float out_var = static_cast<float>(cfg_.outlier_variance);
         const float init_var = static_cast<float>(cfg_.initial_variance);
-        const int rstride = std::max(1, cfg_.ray_stride);
+        const int rstride = std::max(1, ray_stride_override > 0 ? ray_stride_override : cfg_.ray_stride);
 
         for (std::size_t i = 0; i < projected_points_.size();
              i += static_cast<std::size_t>(rstride)) {
